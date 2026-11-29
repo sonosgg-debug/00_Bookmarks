@@ -11,7 +11,7 @@ import time
 import json
 import argparse
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 try:
@@ -141,13 +141,27 @@ def manage_token(force: bool = False):
             expires_at = cached.get("expires_at", 0)
             access_token = cached.get("access_token", "")
             
-            # Guard: If token was issued less than 20 hours ago, or has > 4 hours left
+            # Current time in KST
+            kst_now = datetime.fromtimestamp(now_ts, tz=timezone(timedelta(hours=9)))
+            is_dawn_window = (kst_now.hour == 3)  # 03:00 ~ 03:59 KST scheduled batch window
+
             hours_since_issue = (now_ts - issued_at) / 3600.0
             hours_until_expire = (expires_at - now_ts) / 3600.0
 
             if access_token and not force:
-                # If issued less than 20 hours ago AND still valid
-                if hours_since_issue < 20.0 and hours_until_expire > 1.0:
+                # Skip issuance ONLY IF:
+                # 1) Token still has more than 2 hours left, AND
+                # 2) If it's the 03:00 KST daily batch window, it was already renewed today (within last 4 hours).
+                # (If it's 03:00 KST and token was issued yesterday, hours_since_issue >= 4, so it WILL renew!)
+                should_skip = False
+                if hours_until_expire > 2.0:
+                    if is_dawn_window:
+                        if hours_since_issue < 4.0:
+                            should_skip = True
+                    else:
+                        should_skip = True
+
+                if should_skip:
                     msg = (
                         f"[{now_str}] [SKIP] Existing token is still valid. "
                         f"Issued: {cached.get('issued_at_kst', 'N/A')} ({hours_since_issue:.1f}h ago), "
