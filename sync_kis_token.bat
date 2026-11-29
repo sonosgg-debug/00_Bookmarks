@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo =========================================================
-echo   KIS OpenAPI Token Sync (Oracle Server -> Local PC)
+echo   KIS OpenAPI Token Sync (Oracle Server -^> Local PC)
 echo =========================================================
 echo.
 
