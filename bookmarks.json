@@ -280,5 +280,11 @@
     "name": "Seeking Alpha",
     "url": "https://seekingalpha.com/",
     "color": "default"
+  },
+  {
+    "id": "2a4798f9-024b-4e62-8a17-b2c77722623d",
+    "name": "Hyperliquid",
+    "url": "https://app.hyperliquid.xyz/trade/",
+    "color": "default"
   }
 ]
