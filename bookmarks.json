@@ -192,6 +192,18 @@
     "color": "purple"
   },
   {
+    "id": "1",
+    "name": "Naver Pay 증권",
+    "url": "https://stock.naver.com/",
+    "color": "default"
+  },
+  {
+    "id": "2a4798f9-024b-4e62-8a17-b2c77722623d",
+    "name": "Hyperliquid",
+    "url": "https://app.hyperliquid.xyz/trade/",
+    "color": "default"
+  },
+  {
     "id": "901e3696-60f3-45c5-bb88-b6dce2c9c8db",
     "name": "GenPort 포트AI",
     "url": "https://portai.newsystock.com/",
@@ -224,12 +236,6 @@
     "id": "55500653-ec6c-466c-82bf-cb011d420065",
     "name": "IndexerGo",
     "url": "https://www.indexergo.com"
-  },
-  {
-    "id": "1",
-    "name": "Naver Pay 증권",
-    "url": "https://stock.naver.com/",
-    "color": "default"
   },
   {
     "id": "d6556c50-4de4-4c0a-bfe9-1f93e3cd039a",
@@ -279,12 +285,6 @@
     "id": "2a7acf0c-1fac-4f17-9e0d-5e048119a6b1",
     "name": "Seeking Alpha",
     "url": "https://seekingalpha.com/",
-    "color": "default"
-  },
-  {
-    "id": "2a4798f9-024b-4e62-8a17-b2c77722623d",
-    "name": "Hyperliquid",
-    "url": "https://app.hyperliquid.xyz/trade/",
     "color": "default"
   }
 ]
