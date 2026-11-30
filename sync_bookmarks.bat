@@ -20,7 +20,7 @@ if !ERRORLEVEL! equ 0 (
 ) else (
     echo [2/3] Committing and pushing to GitHub...
     git commit -m "Auto-update bookmarks.json from backup"
-    git pull --rebase origin main
+    git pull --rebase --autostash origin main
     git push origin main
     if !ERRORLEVEL! neq 0 (
         echo [WARNING] GitHub push had issues, continuing to Oracle sync...

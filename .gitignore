@@ -44,3 +44,6 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.tmp
+
+# Junk file prevention
+Local
