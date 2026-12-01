@@ -104,18 +104,19 @@ def sync_krx_database():
         conn = sqlite3.connect(str(LOCAL_DB_FILE))
         cur = conn.cursor()
         tables = [
-            ("index_fundamentals", "지수 기본지표 (PER/PBR/배당)"),
-            ("market_adr", "시장 ADR 및 등락 종목 수"),
-            ("investor_net_purchases", "투자자별 순매수 현황"),
-            ("stock_daily_market", "전종목 시가총액 & 밸류에이션"),
-            ("short_selling_daily", "공매도 거래 및 잔고"),
+            ("index_fundamentals", "지수 기본지표 (PER/PBR/배당)", "date"),
+            ("market_adr", "시장 ADR 및 등락 종목 수", "date"),
+            ("investor_net_purchases", "투자자별 순매수 현황", "date"),
+            ("stock_daily_market", "전종목 시가총액 & 밸류에이션", "date"),
+            ("short_selling_daily", "공매도 거래 및 잔고", "date"),
+            ("kospi200_night_futures", "KOSPI200 야간선물 확정 종가", "trade_date"),
         ]
 
-        for tbl, desc in tables:
+        for tbl, desc, d_col in tables:
             try:
-                cur.execute(f"SELECT COUNT(*), COUNT(DISTINCT date) FROM {tbl}")
+                cur.execute(f"SELECT COUNT(*), COUNT(DISTINCT {d_col}) FROM {tbl}")
                 cnt, dates = cur.fetchone()
-                cur.execute(f"SELECT MIN(date), MAX(date) FROM {tbl}")
+                cur.execute(f"SELECT MIN({d_col}), MAX({d_col}) FROM {tbl}")
                 min_d, max_d = cur.fetchone()
                 print(f"    * {desc:28s} ({tbl}): {cnt:7,d} 건 | {dates:3d} 영업일 ({min_d} ~ {max_d})")
             except Exception as ex:

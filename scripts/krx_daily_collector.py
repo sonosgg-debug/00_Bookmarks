@@ -21,10 +21,16 @@ KRX 일일 일괄 수집 & 캐시 DB 관리자 (krx_daily_collector.py)
 import os
 import sys
 import time
+import json
 import argparse
 import sqlite3
 import datetime
 from pathlib import Path
+
+try:
+    import requests
+except ImportError:
+    requests = None
 
 # -----------------------------------------------------------------------------
 # 1. 환경 및 인증 정보 로드 (pykrx import 전에 수행)
@@ -80,13 +86,11 @@ def load_credentials():
             except Exception as e:
                 print(f"[Auth] Error loading alt key file: {e}")
 
-load_credentials()
-
 # PyKRX 인증 패치 (CD010 비밀번호 변경 연기 및 세션 안정화)
 def patch_pykrx():
     try:
         import pykrx.website.comm.auth as krx_auth
-        import requests
+        import requests as _req
 
         orig_login = getattr(krx_auth, "login_krx", None)
         if not orig_login:
@@ -94,7 +98,7 @@ def patch_pykrx():
 
         def robust_login_krx(login_id: str, login_pw: str, session=None) -> bool:
             if session is None:
-                session = requests.Session()
+                session = _req.Session()
 
             krx_auth.warmup_krx_session(session)
             payload = {
@@ -115,7 +119,6 @@ def patch_pykrx():
                 return False
 
             err_code = data.get("_error_code", "")
-            err_msg = data.get("_error_message", "")
 
             # CD010: 비밀번호 변경 연기
             if err_code == "CD010":
@@ -145,10 +148,20 @@ def patch_pykrx():
     except Exception:
         pass
 
-patch_pykrx()
+_pykrx_loaded = False
+stock = None
 
-# 이제 pykrx 임포트
-import pykrx.stock as stock
+def ensure_pykrx_loaded():
+    """KRX 로그인이 필요한 모드(evening/dawn/all)에서만 지연 로딩하여 불필요한 KRX 로그인을 원천 차단합니다."""
+    global _pykrx_loaded, stock
+    if _pykrx_loaded and stock is not None:
+        return stock
+    load_credentials()
+    patch_pykrx()
+    import pykrx.stock as _stock
+    stock = _stock
+    _pykrx_loaded = True
+    return stock
 
 # -----------------------------------------------------------------------------
 # 2. 휴장일 및 거래일 헬퍼
@@ -316,7 +329,26 @@ def init_database():
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_short_date ON short_selling_daily(date, market);")
 
-        # 6) 수집 이력 로그
+        # 6) KOSPI200 야간선물 일별 종가 & OHLC (01 MarketOverview2 & 07 BeforeSunrise 공동 활용)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS kospi200_night_futures (
+            trade_date TEXT PRIMARY KEY,
+            symbol TEXT,
+            open REAL,
+            high REAL,
+            low REAL,
+            close REAL NOT NULL,
+            day_close REAL,
+            change_amt REAL,
+            change_pct REAL,
+            volume INTEGER DEFAULT 0,
+            is_final INTEGER DEFAULT 0,
+            source TEXT DEFAULT 'PREKOSPI',
+            updated_at TEXT
+        );
+        """)
+
+        # 7) 수집 이력 로그
         conn.execute("""
         CREATE TABLE IF NOT EXISTS collection_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -697,29 +729,181 @@ def pd_isna(val):
         return False
 
 # -----------------------------------------------------------------------------
+# 4.5. KOSPI200 야간선물 확정 종가 수집 (KRX 로그인 불필요 — PreKOSPI 공식 세션 피드)
+# -----------------------------------------------------------------------------
+def fetch_prekospi_night_futures():
+    """
+    PreKOSPI에서 KRX KOSPI200 야간선물 세션 데이터(OHLC, 종가, 직전 주간종가, 마감 여부)를 조회합니다.
+    KRX 로그인을 전혀 사용하지 않습니다.
+    """
+    if requests is None:
+        return None
+    try:
+        url = "https://www.prekospi.com"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        }
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            return None
+        text = resp.text
+        marker = r'\"futures\":'
+        start = text.find(marker)
+        if start == -1:
+            return None
+
+        sub = text[start + len(marker):]
+        sub_unescaped = sub.replace(r'\"', '"').replace(r'\\', '\\')
+        obj, _ = json.JSONDecoder().raw_decode(sub_unescaped)
+
+        price = float(obj.get("price", 0))
+        if price <= 0:
+            return None
+
+        open_p = float(obj.get("open", price))
+        high_p = float(obj.get("high", price))
+        low_p = float(obj.get("low", price))
+        volume = int(obj.get("volume", 0) or 0)
+        symbol = str(obj.get("symbol", "") or "")
+
+        sess = obj.get("session", {}) or {}
+        is_open = bool(sess.get("isOpen", False))
+        day_close = float(sess.get("dayClose", 0)) or float(obj.get("prevClose", price))
+
+        if day_close > 0:
+            change_amt = round(price - day_close, 2)
+            change_pct = round((change_amt / day_close) * 100, 2)
+        else:
+            change_amt = round(price - open_p, 2)
+            change_pct = round((change_amt / open_p) * 100, 2) if open_p else 0.0
+
+        kst = datetime.timezone(datetime.timedelta(hours=9))
+        if sess.get("end"):
+            trade_date = datetime.datetime.fromtimestamp(sess["end"], kst).strftime("%Y-%m-%d")
+        else:
+            now_kst = get_now_kst()
+            if now_kst.hour < 18:
+                trade_date = now_kst.strftime("%Y-%m-%d")
+            else:
+                trade_date = (now_kst + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+        return {
+            "trade_date": trade_date,
+            "symbol": symbol,
+            "open": round(open_p, 2),
+            "high": round(high_p, 2),
+            "low": round(low_p, 2),
+            "close": round(price, 2),
+            "day_close": round(day_close, 2),
+            "change_amt": change_amt,
+            "change_pct": change_pct,
+            "volume": volume,
+            "is_open": is_open,
+            "is_final": 0 if is_open else 1,
+            "source": "PREKOSPI",
+        }
+    except Exception as e:
+        print(f"[NightFutures] PreKOSPI fetch error: {e}")
+        return None
+
+
+def collect_kospi200_night_futures(force=False):
+    """
+    KOSPI200 야간선물 확정 종가 및 OHLC를 kospi200_night_futures 테이블에 저장합니다.
+    화~토 06:02 KST에 실행되어 KRX 야간장(18:00~06:00) 최종 확정가를 단일 진실 공급원(SSOT)으로 기록합니다.
+    """
+    job = "kospi200_night_futures"
+    t0 = time.time()
+    init_database()
+
+    data = fetch_prekospi_night_futures()
+    if not data:
+        msg = "Failed to fetch KOSPI200 night futures from PreKOSPI"
+        log_job(get_now_kst().strftime("%Y%m%d"), job, "FAIL", 0, time.time() - t0, msg)
+        return False, msg
+
+    trade_date = data["trade_date"]
+    now_str = get_now_kst().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db_connection()
+
+    if not force:
+        cur = conn.execute(
+            "SELECT is_final, close FROM kospi200_night_futures WHERE trade_date = ?",
+            (trade_date,)
+        )
+        existing = cur.fetchone()
+        if existing and existing["is_final"] == 1 and data["is_final"] == 1:
+            conn.close()
+            msg = f"Already finalized in DB ({trade_date}: {existing['close']})"
+            log_job(trade_date.replace("-", ""), job, "SKIP", 0, time.time() - t0, msg)
+            return True, msg
+
+    # 장중 임시 수집(is_final=0)이 이미 확정된(is_final=1) 행을 덮어쓰지 않도록 보호
+    if data["is_final"] == 0:
+        cur = conn.execute(
+            "SELECT is_final FROM kospi200_night_futures WHERE trade_date = ?",
+            (trade_date,)
+        )
+        existing = cur.fetchone()
+        if existing and existing["is_final"] == 1 and not force:
+            conn.close()
+            msg = f"Protected finalized row ({trade_date}) from live overwrite"
+            log_job(trade_date.replace("-", ""), job, "SKIP", 0, time.time() - t0, msg)
+            return True, msg
+
+    with conn:
+        conn.execute("""
+        INSERT OR REPLACE INTO kospi200_night_futures
+            (trade_date, symbol, open, high, low, close, day_close, change_amt, change_pct, volume, is_final, source, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            trade_date, data["symbol"], data["open"], data["high"], data["low"],
+            data["close"], data["day_close"], data["change_amt"], data["change_pct"],
+            data["volume"], data["is_final"], data["source"], now_str
+        ))
+    conn.close()
+
+    status_tag = "FINAL" if data["is_final"] == 1 else "LIVE"
+    msg = (
+        f"[{status_tag}] {trade_date} ({data['symbol']}) Close={data['close']} "
+        f"({data['change_amt']:+.2f}, {data['change_pct']:+.2f}%) OHLC=({data['open']}/{data['high']}/{data['low']})"
+    )
+    log_job(trade_date.replace("-", ""), job, "SUCCESS", 1, time.time() - t0, msg)
+    return True, msg
+
+
+# -----------------------------------------------------------------------------
 # 5. 메인 일괄 수집 오케스트레이터 (2단계 분할 수집 지원)
 # -----------------------------------------------------------------------------
 def run_collection_by_mode(mode="all", target_date=None, force=False):
     """
     모드별 수집 오케스트레이터:
-    - evening: 저녁 20:30 KST 실행
-        * 대상일: 오늘(D) (평일 거래일인 경우)
-        * 수집 데이터:
-          1) market_adr (상승, 하락, 보합, 상한, 하한 종목 수)
-          2) investor_net_purchases (외국인, 기관, 연기금 등 13개 주체 확정치)
-          3) stock_daily_market (전종목 시가총액, 종가, 거래대금, 상장주식수, 개별 밸류에이션)
-          4) short_selling_daily (전종목 공매도 거래량 및 비중)
-        * (지수 PER/PBR은 23:00경 산출되므로 저녁엔 스킵)
-    - dawn: 새벽 03:40 KST 실행
-        * 대상일: 어제 이전 마감 거래일(D-1 이하)
-        * 수집 데이터:
-          1) index_fundamentals (코스피, 코스닥, 코스피200, VKOSPI: 최종 PER/PBR/배당)
-          2) 누락 검사: 저녁 수집에서 누락된 테이블이 있다면 자동 보완 수집(Self-Healing)
+    - evening: 저녁 20:30 KST 실행 (KRX 로그인 사용)
+    - dawn: 새벽 03:40 KST 실행 (KRX 로그인 사용)
+    - night: 화~토 새벽 06:02 KST 실행 (KRX 로그인 없음 — KOSPI200 야간선물 확정 종가 수집)
     - all: 지정된 날짜의 전체 데이터 일괄 수집
     """
     init_database()
     now_kst = get_now_kst()
     today_str = now_kst.strftime("%Y%m%d")
+
+    # 야간선물 단독 모드: KRX 로그인을 일절 수행하지 않고 초고속 수집 후 종료
+    if mode == "night":
+        print(f"\n{'='*70}")
+        print(f" KRX Market Cache Collector [Mode: NIGHT FUTURES]")
+        print(f" - Database: {DB_PATH}")
+        print(f" - Current Time (KST): {now_kst.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"{'='*70}\n")
+        print("▶ [Night] Collecting Finalized KOSPI200 Night Futures (Zero KRX Login)...")
+        ok, msg = collect_kospi200_night_futures(force=force)
+        print(f"   -> Result: {msg}")
+        print(f"\n{'='*70}")
+        print(f" [NIGHT Mode] Collection Completed")
+        print(f"{'='*70}\n")
+        return {"kospi200_night_futures": msg}
+
+    # KRX 로그인이 필요한 모드에서만 pykrx 지연 로딩
+    ensure_pykrx_loaded()
 
     if target_date is not None:
         clean_date = target_date.replace("-", "")
@@ -840,12 +1024,19 @@ def show_status():
     print(f"DB Location: {DB_PATH}")
     print(f"File Size: {round(os.path.getsize(DB_PATH) / 1024 / 1024, 2)} MB" if DB_PATH.exists() else "DB not found")
 
-    tables = ["index_fundamentals", "market_adr", "investor_net_purchases", "stock_daily_market", "short_selling_daily"]
-    for tbl in tables:
+    tables = [
+        ("index_fundamentals", "date"),
+        ("market_adr", "date"),
+        ("investor_net_purchases", "date"),
+        ("stock_daily_market", "date"),
+        ("short_selling_daily", "date"),
+        ("kospi200_night_futures", "trade_date"),
+    ]
+    for tbl, d_col in tables:
         try:
-            cur.execute(f"SELECT COUNT(*), COUNT(DISTINCT date) FROM {tbl}")
+            cur.execute(f"SELECT COUNT(*), COUNT(DISTINCT {d_col}) FROM {tbl}")
             cnt, dates = cur.fetchone()
-            cur.execute(f"SELECT MIN(date), MAX(date) FROM {tbl}")
+            cur.execute(f"SELECT MIN({d_col}), MAX({d_col}) FROM {tbl}")
             min_d, max_d = cur.fetchone()
             print(f" - {tbl:24s}: {cnt:7,d} rows | {dates:3d} dates ({min_d} ~ {max_d})")
         except Exception as e:
@@ -867,8 +1058,8 @@ def show_status():
 # -----------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="KRX Daily Batch Collector and SQLite Cache DB")
-    parser.add_argument("--mode", choices=["all", "evening", "dawn"], default="all",
-                        help="Collection mode: 'evening' (20:30), 'dawn' (03:40), or 'all' (default)")
+    parser.add_argument("--mode", choices=["all", "evening", "dawn", "night"], default="all",
+                        help="Collection mode: 'evening' (20:30), 'dawn' (03:40), 'night' (06:02), or 'all' (default)")
     parser.add_argument("--date", type=str, help="Target date to collect (YYYYMMDD or YYYY-MM-DD)")
     parser.add_argument("--days", type=int, default=1, help="Check and backfill last N business days (default: 1)")
     parser.add_argument("--force", action="store_true", help="Force recollected data even if already exists")
