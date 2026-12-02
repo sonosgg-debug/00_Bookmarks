@@ -348,7 +348,21 @@ def init_database():
         );
         """)
 
-        # 7) 수집 이력 로그
+        # 7) 금융투자협회(KOFIA) 증시자금동향 (예탁금, 신용공여잔고, 반대매매) - 01 & 03 공동 활용
+        #    source 우선순위: 'KOFIA' (로컬 PC 한국 IP 공식 3종) > 'NAVER' (제1서버 18:30 무중단 보완)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS kofia_market_funds (
+            date TEXT PRIMARY KEY,
+            deposit_eok REAL,
+            credit_eok REAL,
+            credit_ratio REAL,
+            liquidation_eok REAL,
+            source TEXT DEFAULT 'KOFIA',
+            updated_at TEXT
+        );
+        """)
+
+        # 8) 수집 이력 로그
         conn.execute("""
         CREATE TABLE IF NOT EXISTS collection_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -873,6 +887,96 @@ def collect_kospi200_night_futures(force=False):
 
 
 # -----------------------------------------------------------------------------
+# 4.6. 증시자금동향(예탁금·신용잔고) 서버 자동 수집 (KRX 로그인 불필요 — 네이버 증권 공식 JSON API)
+# -----------------------------------------------------------------------------
+def collect_kofia_funds_from_naver(page_size=20, force=False):
+    """
+    오라클 서버 IP에서 KOFIA FreeSIS가 방화벽 차단되므로, 차단 없는 네이버 증권 trendDeposit API로
+    매일 18:30 고객예탁금·신용잔고를 무중단 자동 수집하여 kofia_market_funds 테이블에 저장합니다.
+    - 이미 source='KOFIA' 공식 데이터로 확정된 날짜는 절대 덮어쓰지 않고 보호합니다.
+    """
+    job = "kofia_market_funds"
+    t0 = time.time()
+    init_database()
+
+    if requests is None:
+        msg = "requests module not installed"
+        log_job(get_now_kst().strftime("%Y%m%d"), job, "FAIL", 0, time.time() - t0, msg)
+        return False, msg
+
+    url = f"https://stock.naver.com/api/domestic/market/trendDeposit?page=1&pageSize={page_size}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://stock.naver.com/market/stock/kr/deposit",
+    }
+
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            msg = f"Naver trendDeposit HTTP {resp.status_code}"
+            log_job(get_now_kst().strftime("%Y%m%d"), job, "FAIL", 0, time.time() - t0, msg)
+            return False, msg
+        items = resp.json().get("content", [])
+    except Exception as e:
+        msg = f"Naver trendDeposit fetch error: {e}"
+        log_job(get_now_kst().strftime("%Y%m%d"), job, "FAIL", 0, time.time() - t0, msg)
+        return False, msg
+
+    if not items:
+        msg = "Empty content from Naver trendDeposit"
+        log_job(get_now_kst().strftime("%Y%m%d"), job, "FAIL", 0, time.time() - t0, msg)
+        return False, msg
+
+    now_str = get_now_kst().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db_connection()
+    inserted = 0
+    protected = 0
+    latest_date = ""
+
+    with conn:
+        for it in items:
+            raw_d = str(it.get("bizdate", "")).strip()
+            if len(raw_d) != 8:
+                continue
+            d_fmt = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+            if d_fmt > latest_date:
+                latest_date = d_fmt
+
+            try:
+                dep = round(float(str(it.get("customerDeposit", 0)).replace(",", "")), 2)
+                cred = round(float(str(it.get("creditLoan", 0)).replace(",", "")), 2)
+            except Exception:
+                continue
+            if dep <= 0:
+                continue
+            ratio = round((cred / dep) * 100.0, 2) if dep > 0 and cred > 0 else None
+
+            cur = conn.execute(
+                "SELECT source, liquidation_eok FROM kofia_market_funds WHERE date = ?",
+                (d_fmt,)
+            )
+            ex = cur.fetchone()
+            # 보호 규칙: 이미 KOFIA 공식 3종 데이터로 확정된 날짜는 NAVER로 절대 덮어쓰지 않음
+            if ex and ex["source"] == "KOFIA" and not force:
+                protected += 1
+                continue
+
+            existing_liq = ex["liquidation_eok"] if ex else None
+            conn.execute("""
+            INSERT OR REPLACE INTO kofia_market_funds
+                (date, deposit_eok, credit_eok, credit_ratio, liquidation_eok, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'NAVER', ?)
+            """, (d_fmt, dep, cred, ratio, existing_liq, now_str))
+            inserted += 1
+
+    conn.close()
+    status = "SUCCESS" if inserted > 0 else "SKIP"
+    msg = f"[NAVER] Latest={latest_date} | Upserted={inserted}, Protected(KOFIA)={protected}"
+    log_job(latest_date.replace("-", "") or get_now_kst().strftime("%Y%m%d"), job, status, inserted, time.time() - t0, msg)
+    return True, msg
+
+
+# -----------------------------------------------------------------------------
 # 5. 메인 일괄 수집 오케스트레이터 (2단계 분할 수집 지원)
 # -----------------------------------------------------------------------------
 def run_collection_by_mode(mode="all", target_date=None, force=False):
@@ -881,6 +985,7 @@ def run_collection_by_mode(mode="all", target_date=None, force=False):
     - evening: 저녁 20:30 KST 실행 (KRX 로그인 사용)
     - dawn: 새벽 03:40 KST 실행 (KRX 로그인 사용)
     - night: 화~토 새벽 06:02 KST 실행 (KRX 로그인 없음 — KOSPI200 야간선물 확정 종가 수집)
+    - kofia: 평일 저녁 18:30 KST 실행 (KRX 로그인 없음 — 네이버 증권 증시자금동향 자동 보완 수집)
     - all: 지정된 날짜의 전체 데이터 일괄 수집
     """
     init_database()
@@ -901,6 +1006,21 @@ def run_collection_by_mode(mode="all", target_date=None, force=False):
         print(f" [NIGHT Mode] Collection Completed")
         print(f"{'='*70}\n")
         return {"kospi200_night_futures": msg}
+
+    # 증시자금동향(KOFIA/NAVER) 단독 모드: KRX 로그인 없이 0.3초 완료
+    if mode == "kofia":
+        print(f"\n{'='*70}")
+        print(f" KRX Market Cache Collector [Mode: KOFIA/NAVER MARKET FUNDS]")
+        print(f" - Database: {DB_PATH}")
+        print(f" - Current Time (KST): {now_kst.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"{'='*70}\n")
+        print("▶ [KOFIA] Collecting Market Funds via Naver trendDeposit (Zero KRX Login, KOFIA Protected)...")
+        ok, msg = collect_kofia_funds_from_naver(page_size=20, force=force)
+        print(f"   -> Result: {msg}")
+        print(f"\n{'='*70}")
+        print(f" [KOFIA Mode] Collection Completed")
+        print(f"{'='*70}\n")
+        return {"kofia_market_funds": msg}
 
     # KRX 로그인이 필요한 모드에서만 pykrx 지연 로딩
     ensure_pykrx_loaded()
@@ -1031,6 +1151,7 @@ def show_status():
         ("stock_daily_market", "date"),
         ("short_selling_daily", "date"),
         ("kospi200_night_futures", "trade_date"),
+        ("kofia_market_funds", "date"),
     ]
     for tbl, d_col in tables:
         try:
@@ -1058,8 +1179,8 @@ def show_status():
 # -----------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="KRX Daily Batch Collector and SQLite Cache DB")
-    parser.add_argument("--mode", choices=["all", "evening", "dawn", "night"], default="all",
-                        help="Collection mode: 'evening' (20:30), 'dawn' (03:40), 'night' (06:02), or 'all' (default)")
+    parser.add_argument("--mode", choices=["all", "evening", "dawn", "night", "kofia"], default="all",
+                        help="Collection mode: 'evening' (20:30), 'dawn' (03:40), 'night' (06:02), 'kofia' (18:30), or 'all'")
     parser.add_argument("--date", type=str, help="Target date to collect (YYYYMMDD or YYYY-MM-DD)")
     parser.add_argument("--days", type=int, default=1, help="Check and backfill last N business days (default: 1)")
     parser.add_argument("--force", action="store_true", help="Force recollected data even if already exists")

@@ -110,6 +110,7 @@ def sync_krx_database():
             ("stock_daily_market", "전종목 시가총액 & 밸류에이션", "date"),
             ("short_selling_daily", "공매도 거래 및 잔고", "date"),
             ("kospi200_night_futures", "KOSPI200 야간선물 확정 종가", "trade_date"),
+            ("kofia_market_funds", "금투협 증시자금 (예탁·신용·반대매매)", "date"),
         ]
 
         for tbl, desc, d_col in tables:

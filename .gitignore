@@ -47,3 +47,5 @@ data/*.tmp
 
 # Junk file prevention
 Local
+
+scripts/kofia_sync.log
